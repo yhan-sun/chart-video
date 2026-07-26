@@ -1,16 +1,17 @@
 {
-  "name": "video",
+  "name": "data-story-engine",
   "version": "1.0.0",
-  "description": "My Remotion video",
+  "description": "A cinematic motion design engine prototype for time series data stories.",
   "repository": {},
   "license": "UNLICENSED",
   "private": true,
   "dependencies": {
     "@remotion/cli": "4.0.499",
+    "@remotion/paths": "^4.0.499",
+    "@remotion/tailwind-v4": "4.0.499",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "remotion": "4.0.499",
-    "@remotion/tailwind-v4": "4.0.499",
     "tailwindcss": "4.0.0"
   },
   "devDependencies": {
