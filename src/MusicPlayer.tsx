@@ -1,3 +1,4 @@
+import { z } from "zod";
 import {
   getAudioDurationInSeconds,
   useWindowedAudioData,
@@ -9,7 +10,6 @@ import {
   AbsoluteFill,
   Audio,
   cancelRender,
-  Composition,
   continueRender,
   delayRender,
   Img,
@@ -22,34 +22,17 @@ import {
 } from "remotion";
 import type { CalculateMetadataFunction } from "remotion";
 import { APP_LOCALE, CHINESE_FONT_STACK, zhCopy } from "./localization";
-import { playerConfig } from "./playerConfig";
 
-const PLAYER_WIDTH = 1920;
-const PLAYER_HEIGHT = 1080;
-const PLAYER_FPS = 30;
-const PLAYER_DEFAULT_SECONDS = 45;
+export const MUSIC_PLAYER_WIDTH = 1920;
+export const MUSIC_PLAYER_HEIGHT = 1080;
+export const MUSIC_PLAYER_FPS = 30;
+export const MUSIC_PLAYER_DEFAULT_SECONDS = 45;
 const PLAYER_MIN_SECONDS = 8;
 const VISUALIZER_BARS = 52;
 
 type LyricLine = {
   time: number;
   text: string;
-};
-
-export type MusicPlayerProps = {
-  title: string;
-  artist: string;
-  album: string;
-  coverSrc?: string;
-  backgroundSrc?: string;
-  backgroundVideoSrc?: string;
-  audioSrc?: string;
-  lyrics?: string | LyricLine[];
-  lyricsSrc?: string;
-  durationInSeconds?: number;
-  loopAudio?: boolean;
-  accentColor: string;
-  secondaryColor: string;
 };
 
 const fallbackLyrics: LyricLine[] = [
@@ -75,6 +58,9 @@ const LYRIC_TRANSITION_SECONDS = 0.72;
 const isExternalAsset = (src: string) =>
   /^(https?:\/\/|data:|blob:)/i.test(src.trim());
 
+const isLocalDiskPath = (src: string) =>
+  /^(file:\/\/|~\/|\/(?!media\/|public\/)|[a-z]:[\\/])/i.test(src);
+
 const resolveAssetSrc = (src?: string) => {
   const normalized = src?.trim();
   if (!normalized) {
@@ -85,7 +71,17 @@ const resolveAssetSrc = (src?: string) => {
     return normalized;
   }
 
-  return staticFile(normalized.replace(/^\/?public\//, "").replace(/^\//, ""));
+  const slashNormalized = normalized.replace(/\\/g, "/");
+  const publicPathIndex = slashNormalized.lastIndexOf("/public/");
+  if (publicPathIndex !== -1) {
+    return staticFile(slashNormalized.slice(publicPathIndex + "/public/".length));
+  }
+
+  if (isLocalDiskPath(slashNormalized)) {
+    return null;
+  }
+
+  return staticFile(slashNormalized.replace(/^\/?public\//, "").replace(/^\//, ""));
 };
 
 const isVideoAsset = (src?: string) =>
@@ -170,25 +166,31 @@ const getLyricScrollPosition = (lines: LyricLine[], seconds: number) => {
   return activeIndex + transitionProgress;
 };
 
-const calculateMusicPlayerMetadata: CalculateMetadataFunction<
-  MusicPlayerProps
-> = async ({ props }) => {
-  const explicitDuration = props.durationInSeconds;
+const resolveExplicitDuration = (durationInSeconds?: number) => {
+  if (!Number.isFinite(durationInSeconds) || !durationInSeconds) {
+    return undefined;
+  }
+
+  return durationInSeconds > 0 ? durationInSeconds : undefined;
+};
+
+const calculateMusicPlayerDurationInFrames = async (props: MusicPlayerProps) => {
+  const explicitDuration = resolveExplicitDuration(props.durationInSeconds);
   const audioSrc = resolveAssetSrc(props.audioSrc);
-  let durationInSeconds = explicitDuration ?? PLAYER_DEFAULT_SECONDS;
+  let durationInSeconds = explicitDuration ?? MUSIC_PLAYER_DEFAULT_SECONDS;
 
   if (!explicitDuration && audioSrc) {
     try {
       durationInSeconds = await getAudioDurationInSeconds(audioSrc);
     } catch {
-      durationInSeconds = PLAYER_DEFAULT_SECONDS;
+      durationInSeconds = MUSIC_PLAYER_DEFAULT_SECONDS;
     }
   }
 
-  return {
-    durationInFrames:
-      Math.max(PLAYER_MIN_SECONDS, Math.ceil(durationInSeconds)) * PLAYER_FPS,
-  };
+  return (
+    Math.max(PLAYER_MIN_SECONDS, Math.ceil(durationInSeconds)) *
+    MUSIC_PLAYER_FPS
+  );
 };
 
 const useLyricsFile = (lyricsSrc?: string) => {
@@ -244,22 +246,79 @@ const useLyricsFile = (lyricsSrc?: string) => {
   return lyricsText;
 };
 
-export const MusicPlayerComposition = () => {
-  return (
-    <Composition
-      id="音乐播放器"
-      component={MusicPlayerShowcase}
-      calculateMetadata={calculateMusicPlayerMetadata}
-      durationInFrames={PLAYER_DEFAULT_SECONDS * PLAYER_FPS}
-      fps={PLAYER_FPS}
-      width={PLAYER_WIDTH}
-      height={PLAYER_HEIGHT}
-      defaultProps={playerConfig satisfies MusicPlayerProps}
-    />
-  );
+export const musicPlayerSchema = z.object({
+  title: z.string().describe("歌曲标题"),
+  artist: z.string().describe("歌手 / 艺术家"),
+  album: z.string().describe("专辑 / 系列"),
+  coverSrc: z.string().optional().describe("封面图路径 (如 media/cover.jpg 或网络URL)"),
+  backgroundSrc: z.string().optional().describe("背景图路径 (如 media/bg.jpg 或网络URL)"),
+  backgroundVideoSrc: z.string().optional().describe("背景视频路径 (如 media/bg.mp4 或网络URL)"),
+  audioSrc: z.string().optional().describe("音乐文件路径 (如 media/song.mp3 或网络URL)"),
+  lyrics: z.string().optional().describe("歌词文本 (支持 LRC 时间戳多行文本)"),
+  lyricsSrc: z.string().optional().describe("歌词文件路径 (如 media/lyrics.lrc)"),
+  durationInSeconds: z.number().optional().describe("视频时长 (秒)"),
+  loopAudio: z.boolean().optional().describe("是否循环播放音频"),
+  accentColor: z.string().describe("主主题色 (HEX颜色)"),
+  secondaryColor: z.string().describe("副主题色 (HEX颜色)"),
+});
+
+export type MusicPlayerProps = z.infer<typeof musicPlayerSchema>;
+
+export const musicPlayerStudioSchema = z.object({
+  标题: z.string().describe("歌曲标题"),
+  歌手: z.string().describe("歌手 / 创作者"),
+  专辑: z.string().describe("专辑 / 系列"),
+  封面图: z.string().describe("封面图路径，留空使用内置封面"),
+  背景图: z.string().describe("背景图路径，和背景视频二选一"),
+  背景视频: z.string().describe("背景视频路径，优先于背景图"),
+  音乐文件: z.string().describe("音乐文件路径，留空静音预览"),
+  歌词文本: z.string().describe("直接填写歌词，支持 LRC 时间戳"),
+  歌词文件: z.string().describe("歌词文件路径，填写后优先使用"),
+  视频时长秒: z.number().describe("0 表示跟随音频，未导入音乐时使用 45 秒"),
+  循环播放音乐: z.boolean().describe("是否循环播放音乐"),
+  主色: z.string().describe("主主题色 HEX"),
+  副色: z.string().describe("副主题色 HEX"),
+});
+
+export type MusicPlayerStudioProps = z.infer<typeof musicPlayerStudioSchema>;
+
+const mapStudioPropsToMusicPlayerProps = (
+  props: MusicPlayerStudioProps,
+): MusicPlayerProps => {
+  return {
+    title: props.标题,
+    artist: props.歌手,
+    album: props.专辑,
+    coverSrc: props.封面图,
+    backgroundSrc: props.背景图,
+    backgroundVideoSrc: props.背景视频,
+    audioSrc: props.音乐文件,
+    lyrics: props.歌词文本,
+    lyricsSrc: props.歌词文件,
+    durationInSeconds: resolveExplicitDuration(props.视频时长秒),
+    loopAudio: props.循环播放音乐,
+    accentColor: props.主色,
+    secondaryColor: props.副色,
+  };
 };
 
-const MusicPlayerShowcase: React.FC<MusicPlayerProps> = ({
+export const calculateMusicPlayerMetadata: CalculateMetadataFunction<
+  MusicPlayerStudioProps
+> = async ({ props }) => {
+  return {
+    durationInFrames: await calculateMusicPlayerDurationInFrames(
+      mapStudioPropsToMusicPlayerProps(props),
+    ),
+  };
+};
+
+export const MusicPlayerStudioShowcase: React.FC<MusicPlayerStudioProps> = (
+  props,
+) => {
+  return <MusicPlayerShowcase {...mapStudioPropsToMusicPlayerProps(props)} />;
+};
+
+export const MusicPlayerShowcase: React.FC<MusicPlayerProps> = ({
   title,
   artist,
   album,
@@ -479,10 +538,10 @@ const GeneratedCover: React.FC<{
 
 const ImportHint: React.FC = () => {
   return (
-      <div style={playerStyles.importHint}>
-        <div style={playerStyles.importHintTitle}>素材导入方式</div>
-      <div style={playerStyles.importHintLine}>1. 打开 http://localhost:5174</div>
-      <div style={playerStyles.importHintLine}>2. 拖入封面、背景、mp3 和歌词</div>
+    <div style={playerStyles.importHint}>
+      <div style={playerStyles.importHintTitle}>素材导入方式</div>
+      <div style={playerStyles.importHintLine}>1. 运行 npm run dev</div>
+      <div style={playerStyles.importHintLine}>2. 打开 http://localhost:5174</div>
       <div style={playerStyles.importHintLine}>3. 在左侧选择「音乐播放器」预览</div>
     </div>
   );

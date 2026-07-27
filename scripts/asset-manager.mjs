@@ -1,15 +1,28 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = process.cwd();
 const port = Number(process.env.ASSET_MANAGER_PORT ?? process.env.PORT ?? 5174);
+const remotionStudioUrl =
+  process.env.REMOTION_STUDIO_URL ?? "http://localhost:3000";
 const mediaDir = path.join(root, "public", "media");
 const stateFile = path.join(mediaDir, "player-assets.json");
 const generatedConfigFile = path.join(root, "src", "playerAssets.ts");
+const rootCompositionFile = path.join(root, "src", "Root.tsx");
 const maxUploadBytes = 800 * 1024 * 1024;
+
+const fallbackLyricsText = [
+  "[00:00.00]让封面先呼吸，背景慢慢亮起来",
+  "[00:05.00]声音不是背景，而是画面的时间轴",
+  "[00:10.00]歌词像光一样浮现，又安静地退场",
+  "[00:16.00]波形、光晕、进度，都跟随音乐生长",
+  "[00:23.00]这不是播放器皮肤，是一支可以渲染的视频",
+  "[00:31.00]导入封面、背景、歌词和 mp3，就能生成成片",
+  "[00:39.00]优美、生动、灵动，但不杂乱",
+].join("\n");
 
 const assetKeys = [
   "title",
@@ -124,6 +137,56 @@ const toTsValue = (value) => {
   return JSON.stringify(value);
 };
 
+const getStudioDefaultEntries = (state) => [
+  ["标题", state.title ?? defaultState.title],
+  ["歌手", state.artist ?? defaultState.artist],
+  ["专辑", state.album ?? defaultState.album],
+  ["封面图", state.coverSrc ?? ""],
+  ["背景图", state.backgroundSrc ?? ""],
+  ["背景视频", state.backgroundVideoSrc ?? ""],
+  ["音乐文件", state.audioSrc ?? ""],
+  ["歌词文本", state.lyrics ?? fallbackLyricsText],
+  ["歌词文件", state.lyricsSrc ?? ""],
+  ["视频时长秒", state.durationInSeconds ?? 0],
+  ["循环播放音乐", state.loopAudio ?? false],
+  ["主色", state.accentColor ?? defaultState.accentColor],
+  ["副色", state.secondaryColor ?? defaultState.secondaryColor],
+];
+
+const createStudioDefaultPropsSource = (state) => {
+  const entries = getStudioDefaultEntries(state)
+    .map(([key, value]) => `          ${JSON.stringify(key)}: ${toTsValue(value)},`)
+    .join("\n");
+
+  return ["        defaultProps={{", entries, "        }}"].join("\n");
+};
+
+const updateRootCompositionDefaults = async (state) => {
+  const source = await readFile(rootCompositionFile, "utf8");
+  const compositionStart = source.indexOf('id="音乐播放器"');
+  if (compositionStart === -1) {
+    throw new Error("没有在 src/Root.tsx 找到「音乐播放器」composition。");
+  }
+
+  const defaultPropsStart = source.indexOf("        defaultProps={{", compositionStart);
+  const compositionEnd = source.indexOf("\n      />", compositionStart);
+  if (defaultPropsStart === -1 || compositionEnd === -1) {
+    throw new Error("没有在 src/Root.tsx 找到可更新的音乐播放器默认配置。");
+  }
+
+  const defaultPropsEnd = source.indexOf("\n        }}", defaultPropsStart);
+  if (defaultPropsEnd === -1 || defaultPropsEnd > compositionEnd) {
+    throw new Error("音乐播放器默认配置格式不完整，无法自动更新。");
+  }
+
+  const nextSource =
+    source.slice(0, defaultPropsStart) +
+    createStudioDefaultPropsSource(state) +
+    source.slice(defaultPropsEnd + "\n        }}".length);
+
+  await writeFile(rootCompositionFile, nextSource);
+};
+
 const writeState = async (state) => {
   await ensureMediaDir();
   const normalized = normalizeState(state);
@@ -141,6 +204,7 @@ const writeState = async (state) => {
   ].join("\n");
 
   await writeFile(generatedConfigFile, source);
+  await updateRootCompositionDefaults(normalized);
   return normalized;
 };
 
@@ -227,6 +291,190 @@ const validateSlotFile = (slot, originalName) => {
   return config;
 };
 
+const cleanLocalPathInput = (value) => {
+  let cleaned = String(value ?? "").trim();
+  cleaned = cleaned.replace(/^['"]|['"]$/g, "");
+
+  if (cleaned.startsWith("file://")) {
+    return fileURLToPath(cleaned);
+  }
+
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      cleaned = new URL(cleaned).pathname;
+    } catch {
+      return cleaned;
+    }
+  }
+
+  try {
+    cleaned = decodeURI(cleaned);
+  } catch {
+    // Keep the pasted value if it is not URI-encoded.
+  }
+
+  cleaned = cleaned.replace(/\\([ "'()&[\]{}!#$;])/g, "$1");
+
+  const nestedMacPath = cleaned.match(/\/(?:Users|Volumes|private|tmp|var)\//);
+  if (nestedMacPath && nestedMacPath.index !== undefined) {
+    cleaned = cleaned.slice(nestedMacPath.index);
+  }
+
+  if (cleaned.startsWith("~/")) {
+    return path.join(process.env.HOME ?? "", cleaned.slice(2));
+  }
+
+  return cleaned;
+};
+
+const isAcceptedBySlot = (slot, filePath) => {
+  const extension = path.extname(filePath).toLowerCase();
+  return Boolean(slotConfig[slot]?.extensions.includes(extension));
+};
+
+const scoreFileForSlot = (filePath, slot) => {
+  if (!isAcceptedBySlot(slot, filePath)) {
+    return -1;
+  }
+
+  const name = path.basename(filePath).toLowerCase();
+  if (slot === "cover") {
+    return /cover|poster|album|封面/.test(name) ? 10 : 2;
+  }
+
+  if (slot === "background") {
+    return /background|bg|背景/.test(name) ? 10 : 1;
+  }
+
+  if (slot === "backgroundVideo") {
+    return /background|bg|video|背景|视频/.test(name) ? 10 : 7;
+  }
+
+  if (slot === "audio") {
+    return /song|music|audio|track|mp3|音乐|歌曲/.test(name) ? 10 : 7;
+  }
+
+  if (slot === "lyrics") {
+    return /lyrics|lyric|lrc|歌词/.test(name) ? 10 : 7;
+  }
+
+  return 0;
+};
+
+const collectLocalFiles = async (rawPaths) => {
+  const filePaths = [];
+
+  for (const rawPath of rawPaths) {
+    const localPath = cleanLocalPathInput(rawPath);
+    if (!localPath) {
+      continue;
+    }
+
+    if (/^https?:\/\//i.test(localPath)) {
+      throw new Error("网络 URL 可以直接填到 Studio 参数里；本地导入请粘贴磁盘文件路径。");
+    }
+
+    if (!path.isAbsolute(localPath)) {
+      throw new Error(`请粘贴完整本地路径：${localPath}`);
+    }
+
+    const info = await stat(localPath);
+    if (info.isDirectory()) {
+      const entries = await readdir(localPath, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isFile()) {
+          filePaths.push(path.join(localPath, entry.name));
+        }
+      }
+      continue;
+    }
+
+    if (info.isFile()) {
+      if (info.size > maxUploadBytes) {
+        throw new Error(`文件太大，当前单个文件上限为 800MB：${localPath}`);
+      }
+
+      filePaths.push(localPath);
+    }
+  }
+
+  return filePaths;
+};
+
+const inferLocalImportPlan = (filePaths, requestedSlot) => {
+  if (requestedSlot) {
+    return filePaths.map((filePath) => ({ filePath, slot: requestedSlot }));
+  }
+
+  const slotOrder = ["cover", "background", "backgroundVideo", "audio", "lyrics"];
+  const candidates = filePaths
+    .flatMap((filePath) =>
+      slotOrder.map((slot) => ({
+        filePath,
+        score: scoreFileForSlot(filePath, slot),
+        slot,
+      })),
+    )
+    .filter((candidate) => candidate.score >= 0)
+    .sort((a, b) => b.score - a.score);
+
+  const usedFiles = new Set();
+  const usedSlots = new Set();
+  const plan = [];
+
+  for (const candidate of candidates) {
+    if (usedFiles.has(candidate.filePath) || usedSlots.has(candidate.slot)) {
+      continue;
+    }
+
+    usedFiles.add(candidate.filePath);
+    usedSlots.add(candidate.slot);
+    plan.push({ filePath: candidate.filePath, slot: candidate.slot });
+  }
+
+  return plan.sort(
+    (a, b) => slotOrder.indexOf(a.slot) - slotOrder.indexOf(b.slot),
+  );
+};
+
+const importLocalFiles = async (plan) => {
+  await ensureMediaDir();
+  const state = await readState();
+  const imported = [];
+
+  for (const { filePath, slot } of plan) {
+    const config = validateSlotFile(slot, filePath);
+    const info = await stat(filePath);
+    if (!info.isFile()) {
+      throw new Error(`不是文件：${filePath}`);
+    }
+
+    if (info.size > maxUploadBytes) {
+      throw new Error(`文件太大，当前单个文件上限为 800MB：${filePath}`);
+    }
+
+    const fileName = sanitizeFileName(slot, path.basename(filePath));
+    const destination = path.join(mediaDir, fileName);
+    await copyFile(filePath, destination);
+
+    for (const key of config.clears ?? []) {
+      state[key] = undefined;
+    }
+
+    state[config.key] = `media/${fileName}`;
+    imported.push({
+      label: config.label,
+      path: state[config.key],
+      source: filePath,
+    });
+  }
+
+  return {
+    imported,
+    state: await writeState(state),
+  };
+};
+
 const handleUpload = async (request, response, url) => {
   const slot = url.searchParams.get("slot") ?? "";
   const originalName =
@@ -257,6 +505,25 @@ const handleUpload = async (request, response, url) => {
     path: state[config.key],
     state: nextState,
   });
+};
+
+const handleLocalImport = async (request, response) => {
+  const incoming = await readJsonBody(request);
+  const rawPaths =
+    typeof incoming.paths === "string"
+      ? incoming.paths.split(/\r?\n/)
+      : Array.isArray(incoming.paths)
+        ? incoming.paths
+        : [];
+  const filePaths = await collectLocalFiles(rawPaths);
+  const plan = inferLocalImportPlan(filePaths, incoming.slot);
+
+  if (plan.length === 0) {
+    throw new Error("没有找到可导入的素材。支持图片 / mp4 / mp3 / lrc / txt。");
+  }
+
+  const result = await importLocalFiles(plan);
+  sendJson(response, 200, { ok: true, ...result });
 };
 
 const openPath = (targetPath) => {
@@ -462,6 +729,17 @@ const html = String.raw`<!doctype html>
         padding: 24px;
       }
 
+      .form h2 {
+        font-size: 20px;
+        margin: 0 0 8px;
+      }
+
+      .form p {
+        color: rgba(244, 239, 228, 0.58);
+        line-height: 1.6;
+        margin: 0 0 16px;
+      }
+
       .form-grid {
         display: grid;
         gap: 16px;
@@ -489,6 +767,10 @@ const html = String.raw`<!doctype html>
       textarea {
         min-height: 120px;
         resize: vertical;
+      }
+
+      #localPaths {
+        min-height: 92px;
       }
 
       .wide {
@@ -544,7 +826,7 @@ const html = String.raw`<!doctype html>
         <div class="actions">
           <button class="button" id="open-folder">打开素材文件夹</button>
           <button class="button" id="choose-folder">选择整个文件夹</button>
-          <a class="button primary" href="http://localhost:3000" target="_blank" rel="noreferrer">打开预览</a>
+          <a class="button primary" href="${remotionStudioUrl}" target="_blank" rel="noreferrer">打开预览</a>
         </div>
       </header>
 
@@ -587,6 +869,17 @@ const html = String.raw`<!doctype html>
           <button class="button" data-pick="lyrics">选择歌词</button>
           <div class="path" data-path="lyricsSrc">未导入</div>
         </article>
+      </section>
+
+      <section class="form">
+        <h2>粘贴本地路径导入</h2>
+        <p>从 Finder、音乐软件或报错信息里复制完整文件路径，每行一个；也可以粘贴一个文件夹路径，系统会自动识别封面、背景、音乐和歌词。</p>
+        <label>本地文件或文件夹路径
+          <textarea id="localPaths" placeholder="/Users/pyu/Music/网易云音乐/歌曲.mp3"></textarea>
+        </label>
+        <div class="actions" style="justify-content: flex-start; margin-top: 18px;">
+          <button class="button primary" id="import-local-paths">复制到素材文件夹并导入</button>
+        </div>
       </section>
 
       <section class="form">
@@ -698,6 +991,31 @@ const html = String.raw`<!doctype html>
         });
         renderState(data.state);
         setStatus("已导入：" + data.path);
+      };
+
+      const importLocalPaths = async () => {
+        const input = document.getElementById("localPaths");
+        const paths = input.value.trim();
+        if (!paths) {
+          setStatus("请先粘贴本地文件或文件夹路径。");
+          return;
+        }
+
+        setStatus("正在复制本地素材...");
+        const data = await requestJson("/api/import-local", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ paths }),
+        });
+
+        renderState(data.state);
+        input.value = "";
+        setStatus(
+          "已导入 " +
+            data.imported.length +
+            " 个素材：" +
+            data.imported.map((item) => item.label).join(" / "),
+        );
       };
 
       const fileScore = (file) => {
@@ -820,6 +1138,14 @@ const html = String.raw`<!doctype html>
         }
       });
 
+      document.getElementById("import-local-paths").addEventListener("click", async () => {
+        try {
+          await importLocalPaths();
+        } catch (error) {
+          setStatus(error.message);
+        }
+      });
+
       document.getElementById("save-config").addEventListener("click", async () => {
         const payload = {
           title: document.getElementById("title").value,
@@ -882,6 +1208,11 @@ const route = async (request, response) => {
       return;
     }
 
+    if (request.method === "POST" && url.pathname === "/api/import-local") {
+      await handleLocalImport(request, response);
+      return;
+    }
+
     if (request.method === "POST" && url.pathname === "/api/config") {
       await handleConfigSave(request, response);
       return;
@@ -916,6 +1247,7 @@ const server = createServer((request, response) => {
 server.listen(port, "127.0.0.1", () => {
   const scriptName = path.basename(fileURLToPath(import.meta.url));
   console.log(`中文素材导入面板已启动：http://localhost:${port}`);
+  console.log(`Remotion 预览地址：${remotionStudioUrl}`);
   console.log(`素材文件夹：${mediaDir}`);
   console.log(`停止服务：在运行 ${scriptName} 的终端按 Ctrl+C`);
 });
