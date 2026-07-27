@@ -11,4 +11,5 @@ export const zhCopy = {
   valueUnit: "指数",
   velocity: "变化速度",
   temporalFocus: "时间焦点",
+  musicEyebrow: "灵动播放器 / 中文歌词模式",
 };

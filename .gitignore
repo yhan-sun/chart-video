@@ -6,3 +6,8 @@ build
 
 # Ignore the output video from Git but not videos you import into src/.
 out
+
+# User-imported media can be large. Keep examples and docs only.
+public/media/*
+!public/media/README.md
+!public/media/example-lyrics.lrc

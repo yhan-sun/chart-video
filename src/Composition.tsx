@@ -213,7 +213,7 @@ const createSmoothPath = (points: { x: number; y: number }[]) => {
 export const MyComposition = () => {
   return (
     <Composition
-      id="DataStoryEngine"
+      id="数据故事引擎"
       component={DataStoryEngine}
       durationInFrames={DURATION_FRAMES}
       fps={FPS}
